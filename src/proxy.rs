@@ -5,7 +5,6 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -415,8 +414,10 @@ fn read_request_head(stream: &mut TcpStream) -> io::Result<(Vec<u8>, Vec<u8>)> {
     }
 }
 
-/// Bidirectional relay with optional epoch watching (OpenCode tunnels close when the exit IP changes).
-fn relay(mut a: TcpStream, mut b: TcpStream, initial_a: Vec<u8>, watch: Option<(PathBuf, u64)>) {
+/// Bidirectional relay. Never cuts an active tunnel just because the exit rotated:
+/// an in-flight model response must be allowed to drain. New requests go through the
+/// rotation gate instead.
+fn relay(a: TcpStream, mut b: TcpStream, initial_a: Vec<u8>) {
     let _ = a.set_read_timeout(None);
     let _ = b.set_read_timeout(None);
     if !initial_a.is_empty() {
@@ -429,14 +430,12 @@ fn relay(mut a: TcpStream, mut b: TcpStream, initial_a: Vec<u8>, watch: Option<(
     let stop = Arc::new(AtomicBool::new(false));
     let stop2 = Arc::clone(&stop);
     let stop_up = Arc::clone(&stop);
-    let watch_a = watch.clone();
     let t_up = thread::spawn(move || {
-        pump(&mut a_r, &mut b_w, &stop_up, watch_a);
+        pump(&mut a_r, &mut b_w, &stop_up);
         let _ = b_w.shutdown(Shutdown::Write);
         let _ = a_r.shutdown(Shutdown::Read);
     });
-    // Watch file shared with the second direction too.
-    pump(&mut b_r, &mut a_w, &stop2, watch);
+    pump(&mut b_r, &mut a_w, &stop2);
     let _ = a_w.shutdown(Shutdown::Write);
     let _ = b_r.shutdown(Shutdown::Read);
     // Make sure the other direction wakes up.
@@ -446,12 +445,11 @@ fn relay(mut a: TcpStream, mut b: TcpStream, initial_a: Vec<u8>, watch: Option<(
     let _ = t_up.join();
 }
 
-fn pump(src: &mut TcpStream, dst: &mut TcpStream, stop: &Arc<AtomicBool>, watch: Option<(PathBuf, u64)>) {
+fn pump(src: &mut TcpStream, dst: &mut TcpStream, stop: &Arc<AtomicBool>) {
     let _ = src.set_read_timeout(Some(Duration::from_millis(1000)));
     let _ = dst.set_write_timeout(Some(Duration::from_millis(30_000)));
     let mut buf = [0u8; 16 * 1024];
     let mut last_active = Instant::now();
-    let mut last_check = Instant::now();
     loop {
         if stop.load(Ordering::Relaxed) {
             break;
@@ -468,15 +466,6 @@ fn pump(src: &mut TcpStream, dst: &mut TcpStream, stop: &Arc<AtomicBool>, watch:
             Err(e) => {
                 let kind = e.kind();
                 if kind == io::ErrorKind::WouldBlock || kind == io::ErrorKind::TimedOut {
-                    if let Some((ref path, epoch)) = watch {
-                        if last_check.elapsed() >= Duration::from_millis(700) {
-                            last_check = Instant::now();
-                            if ((crate::warp::unix_mtime(path) * 1000.0) as u64) != epoch {
-                                stop.store(true, Ordering::Relaxed);
-                                break;
-                            }
-                        }
-                    }
                     if last_active.elapsed() > Duration::from_secs(900) {
                         stop.store(true, Ordering::Relaxed);
                         break;
@@ -518,7 +507,6 @@ fn handle(mut client: TcpStream, sh: ProxyShared) {
             write_error(&mut client, "503", ROTATION_PAUSE_REASON);
             return;
         }
-        let epoch_before = sh.epoch.load(Ordering::Relaxed);
         match open_upstream(&sh, &host, port) {
             Ok(up) => {
                 if client.write_all(format!("{version} 200 Connection Established\r\n\r\n").as_bytes()).is_err() {
@@ -526,12 +514,7 @@ fn handle(mut client: TcpStream, sh: ProxyShared) {
                 }
                 let _ = client.flush();
                 let _ = client.set_read_timeout(None);
-                let watch = if opencode {
-                    Some((sh.cfg.epoch_file.clone(), epoch_before))
-                } else {
-                    None
-                };
-                relay(client, up, leftover, watch);
+                relay(client, up, leftover);
             }
             Err(e) => {
                 let msg = e.text();
@@ -570,7 +553,6 @@ fn handle(mut client: TcpStream, sh: ProxyShared) {
         write_error(&mut client, "503", ROTATION_PAUSE_REASON);
         return;
     }
-    let epoch_before = sh.epoch.load(Ordering::Relaxed);
     let up = match open_upstream(&sh, &host, port) {
         Ok(u) => u,
         Err(e) => {
@@ -633,8 +615,7 @@ fn handle(mut client: TcpStream, sh: ProxyShared) {
         pre = Vec::new();
     }
     let _ = client.set_read_timeout(None);
-    let watch = if opencode { Some((sh.cfg.epoch_file.clone(), epoch_before)) } else { None };
-    relay(client, up, pre, watch);
+    relay(client, up, pre);
 }
 
 pub fn bind_proxy(port: u16, sh: ProxyShared) -> io::Result<TcpListener> {

@@ -699,6 +699,26 @@ pub fn get_latest_session_info(cfg: &Cfg, db: &Path) -> Option<(String, String, 
     Some((id, sqlite::col_str(row, 1), sqlite::col_str(row, 2)))
 }
 
+/// True only when this chat's latest message is an idle row caused by the free limit.
+/// A chat that already received a user/assistant message after that wall is not waiting.
+pub fn needs_resume(db: &Path, sid: &str) -> bool {
+    if sid.is_empty() || !db.is_file() {
+        return false;
+    }
+    let p = db.to_string_lossy().into_owned();
+    let Ok(rows) = sqlite::query(
+        &p,
+        "SELECT type, data FROM session_message WHERE session_id = ? ORDER BY seq DESC LIMIT 1",
+        &[sid],
+    ) else {
+        return false;
+    };
+    let Some(row) = rows.first() else {
+        return false;
+    };
+    sqlite::col_str(row, 0) == "idle" && sqlite::col_str(row, 1).contains("provider.free-limit")
+}
+
 pub fn continue_arrived(db: &Path, sid: &str, since_ms: f64) -> Option<bool> {
     if !db.is_file() {
         return None;
@@ -827,6 +847,11 @@ fn failed_job(cfg: &Cfg, db: &Path, sid: &str, child: &mut Child, log_path: &Pat
         format!("the OpenCode CLI stopped (code {code})")
     };
     if !retried && !timed_out {
+        if !needs_resume(db, sid) {
+            append_log(&cfg.guard_log_file, &format!("[auto-resume] chat {}… already moved on — not retrying", short(sid, 12)));
+            save_result(cfg, sid, Some(true), "");
+            return;
+        }
         append_log(&cfg.guard_log_file, &format!("[auto-resume] 'continue' didn't arrive in chat {}… ({reason}) — trying once more", short(sid, 12)));
         resume_sessions(cfg, db, &[sid.to_string()], true);
         return;
@@ -842,10 +867,18 @@ pub fn resume_active_session(cfg: &Cfg, db: &Path, session_ids: Option<&[String]
         details.push(format!("cleared {cleared} rate limit entries from database"));
     }
     if let Some(sids) = session_ids {
-        let clean: Vec<String> = sids.iter().filter(|s| !s.is_empty()).cloned().collect();
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let clean: Vec<String> = sids
+            .iter()
+            .filter(|s| !s.is_empty() && seen.insert((*s).clone()) && needs_resume(db, s))
+            .cloned()
+            .collect();
+        if clean.is_empty() {
+            details.push("no chats are waiting at the free limit".into());
+            return (false, details.join(" · "));
+        }
         let (sent, notes) = resume_sessions(cfg, db, &clean, false);
-        let uniq: std::collections::HashSet<String> = clean.iter().cloned().collect();
-        details.push(format!("started 'continue' for {sent} of {} chat(s), awaiting confirmation", uniq.len()));
+        details.push(format!("started 'continue' for {sent} of {} chat(s), awaiting confirmation", clean.len()));
         details.extend(notes);
         return (sent > 0, details.join(" · "));
     }
@@ -856,6 +889,9 @@ pub fn resume_active_session(cfg: &Cfg, db: &Path, session_ids: Option<&[String]
         return (false, "OpenCode CLI not found".into());
     };
     if let Some((sid, _, _)) = get_latest_session_info(cfg, db) {
+        if !needs_resume(db, &sid) {
+            return (false, "the latest chat is not waiting at the free limit".into());
+        }
         let (sent, _) = resume_sessions(cfg, db, &[sid.clone()], false);
         details.push(format!("dispatched CLI resume to session {}...", &sid[..sid.len().min(8)]));
         return (sent > 0, details.join(" · "));

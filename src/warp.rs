@@ -5,10 +5,10 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, UNIX_EPOCH};
 
 use crate::net::{curl_run, get_warp_local_v6, parse_trace, WARP_PROXY_PORT};
-use crate::util::{current_warp_scope, egress_mode, now, now_i, normalize_block, Cfg};
+use crate::util::{current_warp_scope, egress_mode, now, now_i, Cfg};
 use crate::win::run_hidden;
 
 pub fn find_warp_cli() -> Option<String> {

@@ -9,7 +9,7 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::net::{
-    curl_run, local_port_open, spawn_detached, test_socks5_alive, TOR_BROWSER_SOCKS_PORT, TOR_DEFAULT_SOCKS_PORT,
+    curl_run, spawn_detached, test_socks5_alive, TOR_BROWSER_SOCKS_PORT, TOR_DEFAULT_SOCKS_PORT,
 };
 use crate::util::{now, Cfg};
 use crate::win::{process_name_by_pid, run_hidden};
@@ -426,7 +426,7 @@ pub fn clear_tor_exit_pin(cfg: &Cfg) -> bool {
     }
 }
 
-fn reset_exclude(cfg: &Cfg) -> bool {
+fn reset_exclude(_cfg: &Cfg) -> bool {
     match tor_control(&["RESETCONF ExcludeExitNodes".into()], TOR_CONTROL_PORT, Duration::from_secs(3)) {
         Some(r) => r.first().map(|x| x.0) == Some(250),
         None => false,
@@ -474,7 +474,7 @@ pub fn set_tor_fresh_exit_nodes(cfg: &Cfg, used_addrs: &[String]) -> (bool, usiz
         return (false, 0, used.len());
     }
     let seed = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(1);
-    let mut fps = if fast_fps.len() >= TOR_FRESH_MAX {
+    let fps = if fast_fps.len() >= TOR_FRESH_MAX {
         sample(&fast_fps, TOR_FRESH_MAX, seed)
     } else {
         let room = TOR_FRESH_MAX - fast_fps.len();

@@ -1,10 +1,10 @@
 //! DeepSeek Heaven guard: watches OpenCode's log/database, rotates the exit when the free limit hits,
-//! tests the new address in a hidden chat, continues waiting chats / moves them to a new chat.
+//! checks the new address with a zero-quota reachability probe, then continues waiting chats / moves
+//! them to a new chat.
 
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
@@ -24,10 +24,10 @@ const POLL_SECONDS: u64 = 10;
 const OPENCODE_IDLE_EXIT_SECONDS: f64 = 90.0;
 const COOLDOWN_SECONDS: i64 = 75;
 const REWALL_SECONDS: i64 = 180;
-const FAILED_HOPS_MAX: i64 = 15;
+const FAILED_HOPS_MAX: i64 = 10;
 const CUSTOM_RETRIES_MAX: i64 = 3;
-const HUNT_GAP_SECONDS: i64 = 12;
-const BACKOFF_SECONDS: i64 = 180;
+const HUNT_GAP_SECONDS: i64 = 20;
+const BACKOFF_SECONDS: i64 = 300;
 const TOR_TRIES: usize = 4;
 const TOR_PREFETCH_AT: i64 = 5;
 const TOR_EARLY_AT: i64 = 6;
@@ -42,6 +42,10 @@ const CHAT_MOVE_FRESH: f64 = 150.0;
 const CHAT_MOVES_PER_HOUR: usize = 10;
 const BLACKLIST_MAX: usize = 200;
 const MAX_READ_BYTES: u64 = 50_000_000;
+const PROBE_RETRY_BASE_SECONDS: i64 = 15;
+const PROBE_RETRY_MAX_TRIES: i64 = 3;
+const PROBE_RETRY_CAP_SECONDS: i64 = 120;
+const STARTUP_RESUME_GRACE: f64 = 180.0;
 
 // ------------------------------------------------------------------ state helpers
 
@@ -112,6 +116,17 @@ fn pending_keys(st: &State) -> Vec<String> {
         .and_then(|v| v.as_object())
         .map(|m| m.keys().cloned().collect())
         .unwrap_or_default()
+}
+
+fn probe_retry_delay(tries: i64) -> i64 {
+    let shift = (tries.saturating_sub(1)).clamp(0, 4) as u32;
+    (PROBE_RETRY_BASE_SECONDS.saturating_mul(1i64 << shift)).min(PROBE_RETRY_CAP_SECONDS)
+}
+
+fn clear_probe_unknown(st: &mut State) {
+    for key in ["probe_unknown_at", "probe_unknown_tries", "probe_unknown_hop"] {
+        st.remove(key);
+    }
 }
 
 fn resumed_get(st: &State, sid: &str) -> f64 {
@@ -207,25 +222,21 @@ fn heartbeat(cfg: &Cfg) {
     util::rotation_gate_refresh(cfg);
 }
 
-/// Arm the pause: stop OpenCode on our proxy, rotate the optional OpenCode-WARP helper to a
-/// fresh exit, then freeze that helper as well so no provider path can be used during rotation.
+/// Arm the pause: stop new OpenCode requests on our proxy while the exit rotates.
+/// The optional OpenCode-WARP helper is moved to its fresh exit through its control API but is
+/// NOT suspended: freezing the process tears down responses that are already streaming through
+/// 8118, which shows up in OpenCode as ECONNRESET / "Connection lost while reading".
 fn activate_gate(cfg: &Cfg, reason: &str, title: &str, body: &str) {
     util::rotation_gate_on(cfg, reason);
     warp::bump_egress_epoch(cfg);
     let mut notes: Vec<String> = Vec::new();
-    let helper_up = crate::helper::listening();
-    if helper_up {
+    if crate::helper::listening() {
         let (ok, msg) = crate::helper::rotate_egress();
         notes.push(if ok {
             format!("opencode-warp rotated to {msg}")
         } else {
             format!("opencode-warp rotate failed ({msg})")
         });
-    }
-    if let Some(pid) = crate::helper::pause(cfg) {
-        notes.push(format!("opencode-warp paused (pid {pid})"));
-    } else if helper_up {
-        notes.push("opencode-warp pause skipped".into());
     }
     append_log(
         &cfg.guard_log_file,
@@ -500,17 +511,53 @@ fn stuck_sessions(cfg: &Cfg, max_age: i64, min_age: i64) -> Vec<String> {
     out
 }
 
+/// Drop waiting chats that are no longer actually stuck: archived chats, the hidden probe chat,
+/// and any chat whose latest message is no longer a free-limit idle row (for example because the
+/// user or a previous 'continue' already moved it on). This is what prevents duplicate resumes.
+fn sync_pending(cfg: &Cfg, st: &mut State) -> usize {
+    if pending_empty(st) {
+        return 0;
+    }
+    let db = oc::db_path(cfg);
+    let ours: HashSet<String> = probe::test_chats(cfg).into_iter().collect();
+    let keys = pending_keys(st);
+    let archived = archived_chats(cfg, &keys);
+    let mut removed = 0usize;
+    let t = now();
+    for sid in keys {
+        let inflight = t - resumed_get(st, &sid) < 90.0;
+        if ours.contains(&sid) || archived.contains(&sid) || (!oc::needs_resume(&db, &sid) && !inflight) {
+            pending_remove(st, &sid);
+            removed += 1;
+        }
+    }
+    if pending_empty(st) {
+        clear_probe_unknown(st);
+        st.remove("probe_spent");
+        st.remove("next_address_at");
+    }
+    if removed > 0 {
+        save_state(cfg, st);
+    }
+    removed
+}
+
 fn resumable(cfg: &Cfg, st: &State) -> Vec<String> {
     let last_hop = gf(st, "last_ok_hop");
+    let db = oc::db_path(cfg);
     let ours: HashSet<String> = probe::test_chats(cfg).into_iter().collect();
     let mut sids: Vec<String> = Vec::new();
     for sid in pending_keys(st) {
         if ours.contains(&sid) {
             continue;
         }
-        if resumed_get(st, &sid) < last_hop {
-            sids.push(sid);
+        if resumed_get(st, &sid) >= last_hop && last_hop > 0.0 {
+            continue;
         }
+        if !oc::needs_resume(&db, &sid) {
+            continue;
+        }
+        sids.push(sid);
     }
     let archived = archived_chats(cfg, &sids);
     let stale = stale_chats(cfg, &sids, now());
@@ -695,6 +742,9 @@ fn reset_mode_counters(st: &mut State, mode: &str) {
         "last_ok_hop",
         "last_hop",
         "custom_reconnect",
+        "probe_unknown_at",
+        "probe_unknown_tries",
+        "probe_unknown_hop",
     ] {
         st.remove(key);
     }
@@ -810,7 +860,9 @@ fn end_pause(cfg: &Cfg, st: &mut State, warp_bin: Option<&str>, now: i64) -> boo
     set_i(st, "hop_counted", 0);
     save_state(cfg, st);
     append_log(&cfg.guard_log_file, "rotation pause is over");
+    sync_pending(cfg, st);
     if pending_empty(st) {
+        save_state(cfg, st);
         return false;
     }
     append_log(
@@ -870,53 +922,42 @@ fn forget_stale_waiting(cfg: &Cfg, st: &mut State, now: i64) {
     );
 }
 
-// ------------------------------------------------------------------ IP test + waiting for the address to come back
+// ------------------------------------------------------------------ IP reachability + waiting for the address to come back
 
-fn probe_model(cfg: &Cfg, sids: &[String], db: &Path) -> String {
-    for sid in sids {
-        let root = oc::root_chat(db, sid);
-        if let Some(info) = oc::chat_info(db, &root) {
-            if !info.model.is_empty() {
-                return info.model;
-            }
-        }
-    }
-    if let Some((sid, _, _)) = oc::get_latest_session_info(cfg, db) {
-        if let Some(info) = oc::chat_info(db, &sid) {
-            return info.model;
-        }
-    }
-    String::new()
-}
-
-fn test_ip_first(cfg: &Cfg, st: &State, sids: &[String]) -> String {
+/// Verify the rotated exit with a zero-quota reachability check. Never sends a model request:
+/// a hidden probe chat would spend the new address's small free allowance before the user's
+/// own chats get their single `continue`.
+fn test_ip_first(cfg: &Cfg, st: &State, _sids: &[String]) -> String {
     if !setting_bool(&cfg.settings_file, "test_ip_first", true) {
-        return "unknown".into();
+        return probe::WORKS.to_string();
     }
+    let mode = egress_mode(cfg);
     heartbeat(cfg);
-    let db = oc::db_path(cfg);
-    let model = probe_model(cfg, sids, &db);
-    let current = gs(st, "current");
-    let (verdict, note) = probe::check_ip(cfg, &model, &current, 45.0);
+    let actual = warp::get_egress_ip(cfg, 8.0);
     heartbeat(cfg);
-    let n = sids.len().max(1);
-    if verdict == probe::WORKS {
+    if actual.is_empty() {
         append_log(
             &cfg.guard_log_file,
-            &format!("tested the new IP in DeepSeek Heaven's own hidden chat: it answered ✓ — sending 'continue' to {n} chat(s)"),
+            "new address failed the lightweight reachability check — NOT sending 'continue' yet",
         );
-    } else if verdict == probe::SPENT {
-        append_log(
-            &cfg.guard_log_file,
-            &format!("tested the new IP in DeepSeek Heaven's own hidden chat: {note} — your chats get no 'continue' on this IP yet"),
-        );
-    } else {
-        append_log(
-            &cfg.guard_log_file,
-            &format!("couldn't test the new IP ({note}) — sending 'continue' directly"),
-        );
+        return probe::UNKNOWN.to_string();
     }
-    verdict
+    let want = gs(st, "current");
+    if matches!(mode.as_str(), "warp" | "clean")
+        && !want.is_empty()
+        && normalize_block(&actual) != normalize_block(&want)
+    {
+        append_log(
+            &cfg.guard_log_file,
+            &format!("traffic is still leaving from {actual}, not the new address {want} — NOT sending 'continue' yet"),
+        );
+        return probe::UNKNOWN.to_string();
+    }
+    append_log(
+        &cfg.guard_log_file,
+        &format!("new address passed the lightweight reachability check: {actual} ✓"),
+    );
+    probe::WORKS.to_string()
 }
 
 fn wait_for_back(cfg: &Cfg, st: &mut State) -> bool {
@@ -978,38 +1019,82 @@ fn dispatch_auto_resume(cfg: &Cfg, st: &mut State) {
         return;
     }
     let _ = oc::clear_opencode_free_limit();
+    sync_pending(cfg, st);
     let sids = resumable(cfg, st);
-    if auto_resume_enabled(cfg) {
-        thread::sleep(Duration::from_secs(3));
-        let verdict = if mode == "custom" {
-            "unknown".to_string()
-        } else {
-            test_ip_first(cfg, st, &sids)
-        };
-        if verdict == probe::SPENT {
-            if wait_for_back(cfg, st) {
-                return;
-            }
-            let back = probe::last_back_at(cfg);
-            let cur = gs(st, "current");
-            blacklist_add(st, &cur, if back > 0.0 { Some(back) } else { None });
-            append_log(&cfg.guard_log_file, "trying the next address");
+    if sids.is_empty() {
+        save_state(cfg, st);
+        return;
+    }
+    if !auto_resume_enabled(cfg) {
+        count_good_ip(cfg, st, false);
+        prune(st);
+        save_state(cfg, st);
+        return;
+    }
+    thread::sleep(Duration::from_secs(3));
+    let verified = mode != "custom";
+    let verdict = if verified {
+        test_ip_first(cfg, st, &sids)
+    } else {
+        probe::WORKS.to_string()
+    };
+    if verdict == probe::SPENT {
+        clear_probe_unknown(st);
+        if wait_for_back(cfg, st) {
+            return;
+        }
+        let back = probe::last_back_at(cfg);
+        let cur = gs(st, "current");
+        blacklist_add(st, &cur, if back > 0.0 { Some(back) } else { None });
+        append_log(&cfg.guard_log_file, "trying the next address");
+        set_f(st, "probe_spent", gf(st, "last_ok_hop"));
+        save_state(cfg, st);
+        return;
+    }
+    if verdict != probe::WORKS {
+        // No confirmation that this address can answer. Never blind-send 'continue'
+        // on it: retry the reachability check with backoff, then move on without resuming.
+        let tries = gi(st, "probe_unknown_tries") + 1;
+        let t = now_i();
+        if tries >= PROBE_RETRY_MAX_TRIES {
+            append_log(
+                &cfg.guard_log_file,
+                &format!("still couldn't confirm this address after {tries} checks — moving to another address without sending 'continue'"),
+            );
+            clear_probe_unknown(st);
             set_f(st, "probe_spent", gf(st, "last_ok_hop"));
             save_state(cfg, st);
             return;
         }
-        if mode != "custom" {
-            count_good_ip(cfg, st, verdict == probe::WORKS);
-        }
-        let db = oc::db_path(cfg);
-        let (ok, msg) = oc::resume_active_session(cfg, &db, if sids.is_empty() { None } else { Some(&sids) });
-        let dispatch_status = if ok { "request started" } else { "request not started" };
-        append_log(&cfg.guard_log_file, &format!("[auto-resume] {dispatch_status}: {msg}"));
+        let delay = probe_retry_delay(tries);
+        set_i(st, "probe_unknown_at", t + delay);
+        set_i(st, "probe_unknown_tries", tries);
+        set_f(st, "probe_unknown_hop", gf(st, "last_ok_hop"));
+        save_state(cfg, st);
+        append_log(
+            &cfg.guard_log_file,
+            &format!("checking this address again in {delay}s before sending any 'continue'"),
+        );
+        return;
+    }
+    clear_probe_unknown(st);
+    if verified {
+        count_good_ip(cfg, st, true);
     } else {
         count_good_ip(cfg, st, false);
     }
+    let db = oc::db_path(cfg);
+    let send: Vec<String> = sids.into_iter().filter(|sid| oc::needs_resume(&db, sid)).collect();
+    if send.is_empty() {
+        sync_pending(cfg, st);
+        save_state(cfg, st);
+        return;
+    }
+    let (ok, msg) = oc::resume_active_session(cfg, &db, Some(&send));
+    let dispatch_status = if ok { "request started" } else { "request not started" };
+    append_log(&cfg.guard_log_file, &format!("[auto-resume] {dispatch_status}: {msg}"));
     let t = now();
-    for sid in &sids {
+    for sid in &send {
         resumed_set(st, sid, t);
         pending_remove(st, sid);
     }
@@ -1152,6 +1237,74 @@ fn switch_to_tor(cfg: &Cfg, wait: bool, auto_until: f64) -> (bool, String) {
     }
     warp::bump_egress_epoch(cfg);
     (true, msg)
+}
+
+/// If the guard itself switched to Tor as a fallback and Tor turns out not to have a usable exit,
+/// go straight back to WARP and pause rotation. Never keep looping on a broken fallback.
+fn leave_broken_tor(cfg: &Cfg, st: &mut State, why: &str) -> bool {
+    let e = get_egress(cfg);
+    if e.mode != "tor" || e.auto_tor_until.is_none() {
+        return false;
+    }
+    let mut ne = e.clone();
+    ne.mode = "warp".into();
+    ne.auto_tor_until = None;
+    ne.auto_tor_since = None;
+    save_egress(cfg, &ne);
+    warp::bump_egress_epoch(cfg);
+    let t = now_i();
+    set_i(st, "backoff_until", t + BACKOFF_SECONDS);
+    set_i(st, "failed_hops", FAILED_HOPS_MAX);
+    set_i(st, "backoff_logged", t);
+    set_i(st, "pause_started", t);
+    st.remove("next_address_at");
+    st.remove("auto_tor_at");
+    st.remove("auto_tor_wanted");
+    clear_probe_unknown(st);
+    save_state(cfg, st);
+    append_log(
+        &cfg.guard_log_file,
+        &format!(
+            "auto Tor couldn't get a working exit ({why}) — switched back to WARP and paused rotation for {} min",
+            BACKOFF_SECONDS / 60
+        ),
+    );
+    true
+}
+
+fn pause_bad_tor_exit(cfg: &Cfg, st: &mut State, why: &str) {
+    let t = now_i();
+    set_i(st, "backoff_until", t + BACKOFF_SECONDS);
+    set_i(st, "failed_hops", FAILED_HOPS_MAX);
+    set_i(st, "backoff_logged", t);
+    set_i(st, "pause_started", t);
+    st.remove("next_address_at");
+    clear_probe_unknown(st);
+    save_state(cfg, st);
+    append_log(
+        &cfg.guard_log_file,
+        &format!(
+            "Tor couldn't get a working new exit ({why}) — not sending 'continue'; paused Tor rotation for {} min",
+            BACKOFF_SECONDS / 60
+        ),
+    );
+}
+
+fn recover_bad_auto_tor(cfg: &Cfg, st: &mut State) -> bool {
+    let e = get_egress(cfg);
+    if e.mode != "tor" || e.auto_tor_until.is_none() {
+        return false;
+    }
+    let usable = tor::get_active_tor_target()
+        .map(|(h, p)| {
+            let info = crate::warp::trace_via_socks(&h, p, 6.0);
+            !info.get("ip").map(|s| s.trim().is_empty()).unwrap_or(true)
+        })
+        .unwrap_or(false);
+    if usable {
+        return false;
+    }
+    leave_broken_tor(cfg, st, "Tor has no usable exit")
 }
 
 fn auto_tor_back(cfg: &Cfg, st: &mut State, now: i64) -> bool {
@@ -1329,6 +1482,7 @@ fn rotate(cfg: &Cfg, st: &mut State, warp_bin: Option<&str>, fresh: bool, resume
 fn rotate_connection(cfg: &Cfg, st: &mut State, warp_bin: Option<&str>, mode: &str, fresh: bool, resume: bool) {
     use crate::warp::trace_via_socks;
     let mut now = now_i();
+    clear_probe_unknown(st);
     heartbeat(cfg);
     let mut gate = RotationGate::arm(cfg);
 
@@ -1404,6 +1558,24 @@ fn rotate_connection(cfg: &Cfg, st: &mut State, warp_bin: Option<&str>, mode: &s
             if attempt < TOR_TRIES {
                 thread::sleep(Duration::from_secs(10));
             }
+        }
+        if new_ip.is_empty() || (!old_ip.is_empty() && new_ip == old_ip) {
+            let why = if new_ip.is_empty() {
+                "no usable exit".to_string()
+            } else {
+                format!("kept the same exit {new_ip}")
+            };
+            append_log(
+                &cfg.guard_log_file,
+                &format!(
+                    "Tor rotation #{try_note}: {why} — not sending 'continue'",
+                    try_note = gi(st, "hops") + 1
+                ),
+            );
+            if !leave_broken_tor(cfg, st, &why) {
+                pause_bad_tor_exit(cfg, st, &why);
+            }
+            return;
         }
         warp::bump_egress_epoch(cfg);
         now = now_i();
@@ -1702,6 +1874,12 @@ fn read_new_log_bytes(cfg: &Cfg, st: &mut State, scan: bool) -> (bool, Vec<Strin
 // ------------------------------------------------------------------ stuck sessions rescue
 
 fn rescue_stuck_at_start(cfg: &Cfg, st: &mut State, warp_bin: Option<&str>, asked: bool) {
+    if !auto_resume_enabled(cfg) {
+        if asked {
+            append_log(&cfg.guard_log_file, "auto-resume is disabled in the app — not resuming chats");
+        }
+        return;
+    }
     let now = now_i();
     if asked {
         if now < gi(st, "backoff_until") {
@@ -1713,7 +1891,11 @@ fn rescue_stuck_at_start(cfg: &Cfg, st: &mut State, warp_bin: Option<&str>, aske
     } else if now < gi(st, "backoff_until") {
         return;
     }
-    let stuck = stuck_sessions(cfg, STUCK_LOOKBACK, 0);
+    let db = oc::db_path(cfg);
+    let mut stuck = stuck_sessions(cfg, STUCK_LOOKBACK, 0);
+    if !asked {
+        stuck.retain(|sid| oc::needs_resume(&db, sid) && (now as f64) - resumed_get(st, sid) >= STARTUP_RESUME_GRACE);
+    }
     if !asked && !stuck.is_empty() && now - gi(st, "last_hop") < COOLDOWN_SECONDS {
         let _ = move_limited_chats(cfg, st, &stuck, now);
         return;
@@ -1771,6 +1953,20 @@ pub fn run_guard(cfg: Cfg) -> i32 {
     let warp_bin = find_warp_cli();
     let mut st = load_state(&cfg);
     backfill_good_hops(&cfg, &mut st);
+    // The hidden-chat IP probe is retired: it spent the new address's free messages.
+    // Clear any probe/wait state left behind by an older build so it cannot trigger a
+    // bogus wall or a resume loop on startup.
+    for key in [
+        "probe_spent",
+        "probe_unknown_at",
+        "probe_unknown_tries",
+        "probe_unknown_hop",
+        "wait_back_until",
+        "wait_back_hop",
+    ] {
+        st.remove(key);
+    }
+    save_state(&cfg, &st);
     append_log(
         &cfg.guard_log_file,
         &format!(
@@ -1779,6 +1975,8 @@ pub fn run_guard(cfg: Cfg) -> i32 {
         ),
     );
     heartbeat(&cfg);
+    recover_bad_auto_tor(&cfg, &mut st);
+    sync_pending(&cfg, &mut st);
     rescue_stuck_at_start(&cfg, &mut st, warp_bin.as_deref(), false);
 
     let mut previous_mode = egress_mode(&cfg);
@@ -1817,6 +2015,7 @@ pub fn run_guard(cfg: Cfg) -> i32 {
         }
         idle_since = None;
         let now = now_i();
+        sync_pending(&cfg, &mut st);
         if util::rotation_gate_active(&cfg) && pending_empty(&st) {
             release_gate(&cfg, "no chats waiting");
         }
@@ -1830,6 +2029,16 @@ pub fn run_guard(cfg: Cfg) -> i32 {
         if mode == "vpn" {
             let _ = read_new_log_bytes(&cfg, &mut st, false);
             continue;
+        }
+        if gi(&st, "probe_unknown_at") > 0 {
+            if pending_empty(&st) || gf(&st, "probe_unknown_hop") != gf(&st, "last_ok_hop") {
+                clear_probe_unknown(&mut st);
+                save_state(&cfg, &st);
+            } else if now >= gi(&st, "probe_unknown_at") {
+                append_log(&cfg.guard_log_file, "re-checking the current address before sending any 'continue'");
+                dispatch_auto_resume(&cfg, &mut st);
+                continue;
+            }
         }
         if cfg.kick_file.is_file() {
             let _ = fs::remove_file(&cfg.kick_file);
@@ -1851,6 +2060,7 @@ pub fn run_guard(cfg: Cfg) -> i32 {
             set_i(&mut st, "last_ok_hop", 0);
             st.remove("next_address_at");
             st.remove("auto_tor_wanted");
+            clear_probe_unknown(&mut st);
             save_state(&cfg, &st);
             append_log(&cfg.guard_log_file, "the user asked for a new address now");
             if matches!(mode.as_str(), "warp" | "clean" | "tor" | "custom") {

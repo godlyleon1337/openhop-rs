@@ -24,13 +24,17 @@
 [OpenCode](https://opencode.ai/) going when the free-tier limit arrives:
 
 1. **Watches** OpenCode's log for the free-limit message.
-2. **Pauses** OpenCode — the local proxy answers `503` for OpenCode hosts and the
-   optional `opencode-warp.exe` helper is rotated and frozen — while it **hops** to a
-   fresh internet address through Cloudflare WARP.
-3. **Continues** the waiting chat in place once the new IP is live (sends `continue`
-   and verifies the reply arrived through SQLite). An optional *Open a new chat at
-   the limit* mode carries the work over to a fresh chat with a full context handoff.
-4. **Tests** each new exit IP in a hidden archived chat before you lose a turn.
+2. **Pauses** new OpenCode requests — the local proxy answers `503` for OpenCode
+   hosts while in-flight responses drain, and the optional `opencode-warp.exe` helper
+   is moved to a fresh exit — while it **hops** to a fresh internet address through
+   Cloudflare WARP.
+3. **Continues** the waiting chat in place once the new IP is live (sends one
+   `continue` and verifies it arrived through SQLite). A chat is only resumed while
+   its latest SQLite message is still the free-limit idle row. An optional *Open a
+   new chat at the limit* mode carries the work over to a fresh chat with a full
+   context handoff.
+4. **Checks** each new exit IP with a zero-quota reachability check before sending
+   any `continue`; the old hidden IP-test chat is retired.
 5. **Shows** an estimated free-limit meter in the window (`FREE LIMIT · EST.`) and
    native tray alerts when a rotation is imminent, happening and done.
 
@@ -70,21 +74,25 @@ protected orb is animating.
 ## Features
 
 - **Fail-closed proxy** on `127.0.0.1` — leak checks and WARP repair in the background.
-- **Rotation pause gate** — while the guard is rotating to a new IP, OpenCode hosts
-  get `503` from the proxy and the optional `opencode-warp.exe` helper (used by the
-  OpenCode-WARP plugin on `127.0.0.1:8118`) is rotated to a fresh exit and suspended;
-  a detached watchdog resumes it if the gate closes or expires, even if the guard
-  dies mid-rotation. The window shows `ROTATING` / `Changing IP — OpenCode paused`
-  and the tray icon turns amber.
+- **Rotation pause gate** — while the guard is rotating to a new IP, new OpenCode
+  requests get `503` from the proxy (already-streaming responses finish on their
+  own), and the optional `opencode-warp.exe` helper (used by the OpenCode-WARP
+  plugin on `127.0.0.1:8118`) is moved to a fresh exit. The gate lifts once the new
+  IP is applied, and a detached watchdog clears a stale gate if the guard dies
+  mid-rotation. The window shows `ROTATING` / `Changing IP — OpenCode paused` and
+  the tray icon turns amber.
 - **Native alerts** — tray toasts for *Rotating IP now*, *Free limit reached*,
   *New IP live* and *Rotation ended*.
 - **Free-limit estimate meter** — `FREE LIMIT · EST. ~N% used · calls / ~cap calls`
   in the hero card, computed from OpenCode's SQLite DB for the current IP/rotation
   and re-calibrated whenever a real wall is observed.
-- **WARP /64 rotation** when the limit appears, with exit-IP probing in a hidden
-  archived chat.
-- **Continue recovery** — sends `continue` in the waiting chat once the new IP is
-  live and verifies the assistant reply arrived through SQLite. Optional *Open a new
+- **WARP /64 rotation** when the limit appears, followed by a zero-quota
+  reachability check on the new exit before any chat is resumed.
+- **Continue recovery** — sends one `continue` in the waiting chat once the new IP
+  is live and verifies it arrived through SQLite. A chat is only resumed when its
+  latest SQLite message is still a free-limit idle row, and the guard is the single
+  owner of rotation/continue (companion plugins stay passive). Repeated walls are
+  bounded (10 failed hops, then a 5-minute rotation backoff). Optional *Open a new
   chat at the limit* mode hands off to a fresh chat with the original request,
   compaction summary, recent transcript, tool/sub-agent lines, last reasoning thought
   and the complete final assistant output (up to 24,000 chars).
@@ -151,10 +159,10 @@ app/tray badge.
 | `src/main.rs` | Entry point and CLI modes (`--tray`, `--window`, `--lane`, `--guard`, `--keeper`, `--proxy`) |
 | `src/proxy.rs` | Fail-closed local HTTP proxy and upstream dialing |
 | `src/guard.rs` | OpenCode log watcher, limit detection, rotation gate, notifications and continue/handoff orchestration |
-| `src/helper.rs` | Optional OpenCode-WARP helper control: rotate exit, suspend during the gate, detached resume watchdog |
+| `src/helper.rs` | Optional OpenCode-WARP helper control: rotate exit, detached resume watchdog |
 | `src/keeper.rs` | WARP supervision, reconnects, leak repair, heartbeats |
 | `src/oc.rs` | OpenCode session/SQLite/log handling, handoff text builder, continue checks |
-| `src/probe.rs` | Hidden archived IP-test chat |
+| `src/probe.rs` | Legacy hidden IP-test chat identifiers (probe retired; guard uses a zero-quota reachability check) |
 | `src/sqlite.rs` | FFI to the system `winsqlite3.dll` |
 | `src/ui.rs` | Win32/GDI window, tray icon, animated orb, toggles, back-buffered rendering |
 | `src/tor.rs`, `src/warp.rs` | Tor fallback process control and WARP CLI integration |
@@ -166,11 +174,11 @@ app/tray badge.
 
 - Live-tested on Windows 11 with OpenCode Desktop/CLI and Cloudflare WARP: proxy
   startup, `newip` IP rotation, a natural free-limit wall → WARP `/64` rotation →
-  hidden-chat probe → same-chat `continue` → assistant reply verified in SQLite,
-  the rotation pause gate (proxy `503`, frozen `opencode-warp.exe` timing out on
-  `8118`, helper resumed and gate lifted when the new IP applied), the estimated
-  usage meter, tray alerts, live CLI round-trips through the proxy, and the
-  tray/window UI.
+  zero-quota reachability check → one same-chat `continue` → active assistant
+  messages verified in SQLite, the rotation pause gate (proxy `503` for new
+  requests while in-flight streams drain, gate lifted when the new IP applied),
+  duplicate-resume filtering, repeated-wall backoff, the estimated usage meter,
+  tray alerts, live CLI round-trips through the proxy, and the tray/window UI.
 - Not yet exercised live: the Tor / custom-proxy / VPN paths (implemented) and the
   optional new-chat handoff path on a live wall.
 - Compared with the Python app, the UI does not include the open-OpenCode /
