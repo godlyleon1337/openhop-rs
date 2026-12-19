@@ -204,6 +204,129 @@ fn backfill_good_hops(cfg: &Cfg, st: &mut State) {
 
 fn heartbeat(cfg: &Cfg) {
     util::write_text(&cfg.heartbeat_guard, &now_i().to_string());
+    util::rotation_gate_refresh(cfg);
+}
+
+/// Arm the pause: stop OpenCode on our proxy, rotate the optional OpenCode-WARP helper to a
+/// fresh exit, then freeze that helper as well so no provider path can be used during rotation.
+fn activate_gate(cfg: &Cfg, reason: &str, title: &str, body: &str) {
+    util::rotation_gate_on(cfg, reason);
+    warp::bump_egress_epoch(cfg);
+    let mut notes: Vec<String> = Vec::new();
+    let helper_up = crate::helper::listening();
+    if helper_up {
+        let (ok, msg) = crate::helper::rotate_egress();
+        notes.push(if ok {
+            format!("opencode-warp rotated to {msg}")
+        } else {
+            format!("opencode-warp rotate failed ({msg})")
+        });
+    }
+    if let Some(pid) = crate::helper::pause(cfg) {
+        notes.push(format!("opencode-warp paused (pid {pid})"));
+    } else if helper_up {
+        notes.push("opencode-warp pause skipped".into());
+    }
+    append_log(
+        &cfg.guard_log_file,
+        &format!(
+            "rotation gate ON: {reason}{}",
+            if notes.is_empty() { String::new() } else { format!(" [{}]", notes.join("; ")) }
+        ),
+    );
+    crate::ui::notify(title, body);
+}
+
+/// Lift the pause (idempotent): resume the helper first, then let our proxy through.
+fn release_gate(cfg: &Cfg, why: &str) {
+    let had_gate = cfg.rotation_gate_file.is_file();
+    let resumed = crate::helper::resume(cfg);
+    util::rotation_gate_off(cfg);
+    if had_gate || resumed.is_some() {
+        let extra = if let Some(pid) = resumed {
+            format!(" [opencode-warp resumed (pid {pid})]")
+        } else if had_gate {
+            String::new()
+        } else {
+            String::new()
+        };
+        append_log(
+            &cfg.guard_log_file,
+            &format!("rotation gate OFF: {why}{extra}"),
+        );
+    }
+}
+
+/// Holds the proxy's OpenCode pause gate for the duration of a rotation attempt.
+struct RotationGate<'a> {
+    cfg: &'a Cfg,
+    open: bool,
+}
+
+impl<'a> RotationGate<'a> {
+    fn arm(cfg: &'a Cfg) -> Self {
+        if util::rotation_gate_active(cfg) {
+            util::rotation_gate_on(cfg, "Changing to a new IP");
+            crate::ui::notify(
+                "Rotating IP now",
+                "OpenCode is paused until the new address is ready.",
+            );
+        } else {
+            activate_gate(
+                cfg,
+                "Changing to a new IP",
+                "Rotating IP now",
+                "OpenCode is paused until the new address is ready.",
+            );
+        }
+        Self { cfg, open: true }
+    }
+
+    fn applied(&mut self, target: &str) {
+        if !self.open {
+            return;
+        }
+        self.open = false;
+        release_gate(self.cfg, "new IP applied");
+        let label = if target.is_empty() { "a new address" } else { target };
+        crate::ui::notify(
+            "New IP live",
+            &format!("Rotated to {label} - OpenCode is unblocked."),
+        );
+    }
+}
+
+impl Drop for RotationGate<'_> {
+    fn drop(&mut self) {
+        if self.open {
+            self.open = false;
+            release_gate(self.cfg, "rotation attempt ended without a new IP");
+            if util::notify_throttle("guard-rot-end", 3.0) {
+                crate::ui::notify(
+                    "Rotation ended",
+                    "The IP did not change - OpenCode is unblocked again.",
+                );
+            }
+        }
+    }
+}
+
+/// Pause OpenCode while a detected wall waits for its rotation (only when a chat is waiting).
+fn arm_rotation_gate(cfg: &Cfg, st: &State, reason: &str) -> bool {
+    if pending_empty(st) {
+        return false;
+    }
+    if util::rotation_gate_active(cfg) {
+        util::rotation_gate_on(cfg, reason);
+    } else {
+        activate_gate(
+            cfg,
+            reason,
+            "Free limit reached",
+            "Rotating to a new IP - OpenCode is paused until the new address is ready.",
+        );
+    }
+    true
 }
 
 // ------------------------------------------------------------------ Tor download status
@@ -1144,9 +1267,11 @@ fn activate_auto_tor(cfg: &Cfg, st: &mut State, warp_bin: Option<&str>, now: i64
     }
     save_state(cfg, st);
     heartbeat(cfg);
+    arm_rotation_gate(cfg, st, "Free limit reached - switching to Tor for a new IP");
     let (switched, msg) = switch_to_tor(cfg, true, until);
     heartbeat(cfg);
     if !switched {
+        release_gate(cfg, "Tor switch failed");
         let t = now_i();
         set_i(st, "backoff_until", backoff_until.max(t + 60));
         set_i(st, "failed_hops", FAILED_HOPS_MAX);
@@ -1205,6 +1330,7 @@ fn rotate_connection(cfg: &Cfg, st: &mut State, warp_bin: Option<&str>, mode: &s
     use crate::warp::trace_via_socks;
     let mut now = now_i();
     heartbeat(cfg);
+    let mut gate = RotationGate::arm(cfg);
 
     // 1. Tor Network mode: new circuit, skipping exits already used up today.
     if mode == "tor" {
@@ -1332,6 +1458,7 @@ fn rotate_connection(cfg: &Cfg, st: &mut State, warp_bin: Option<&str>, mode: &s
         st.remove("tor_dry_rounds");
         set_f(st, "last_ok_hop", now as f64);
         save_state(cfg, st);
+        gate.applied(&new_ip);
         dispatch_auto_resume(cfg, st);
         return;
     }
@@ -1384,6 +1511,7 @@ fn rotate_connection(cfg: &Cfg, st: &mut State, warp_bin: Option<&str>, mode: &s
         save_state(cfg, st);
         append_log(&cfg.guard_log_file, &format!("Custom proxy reconnect #{hops}: {msg}"));
         set_f(st, "last_ok_hop", now as f64);
+        gate.applied(&msg);
         dispatch_auto_resume(cfg, st);
         return;
     }
@@ -1469,6 +1597,7 @@ fn rotate_connection(cfg: &Cfg, st: &mut State, warp_bin: Option<&str>, mode: &s
         );
         let _ = fs::write(&cfg.edge_reroll_file, now.to_string());
         set_f(st, "last_ok_hop", now as f64);
+        gate.applied(&new_v6);
         if resume {
             dispatch_auto_resume(cfg, st);
         } else {
@@ -1629,6 +1758,16 @@ fn rescue_stuck_at_start(cfg: &Cfg, st: &mut State, warp_bin: Option<&str>, aske
 // ------------------------------------------------------------------ main loop
 
 pub fn run_guard(cfg: Cfg) -> i32 {
+    struct GateCleanup<'a>(&'a Cfg);
+    impl Drop for GateCleanup<'_> {
+        fn drop(&mut self) {
+            let _ = crate::helper::resume(self.0);
+            util::rotation_gate_off(self.0);
+        }
+    }
+    util::rotation_gate_off(&cfg);
+    let _ = crate::helper::resume_stale(&cfg);
+    let _gate_cleanup = GateCleanup(&cfg);
     let warp_bin = find_warp_cli();
     let mut st = load_state(&cfg);
     backfill_good_hops(&cfg, &mut st);
@@ -1658,6 +1797,9 @@ pub fn run_guard(cfg: Cfg) -> i32 {
             return 0;
         }
         if !win::opencode_running() {
+            if cfg.rotation_gate_file.is_file() {
+                release_gate(&cfg, "OpenCode closed");
+            }
             let t = now();
             match idle_since {
                 None => idle_since = Some(t),
@@ -1675,6 +1817,9 @@ pub fn run_guard(cfg: Cfg) -> i32 {
         }
         idle_since = None;
         let now = now_i();
+        if util::rotation_gate_active(&cfg) && pending_empty(&st) {
+            release_gate(&cfg, "no chats waiting");
+        }
         let mode = egress_mode(&cfg);
         if mode != previous_mode || gs(&st, "guard_mode") != mode {
             reset_mode_counters(&mut st, &mode);
@@ -1724,6 +1869,7 @@ pub fn run_guard(cfg: Cfg) -> i32 {
         retry_waiting_address(&cfg, &mut st, warp_bin.as_deref(), now);
 
         let (mut wall, mut sessions) = read_new_log_bytes(&cfg, &mut st, true);
+        let log_wall = wall;
         if check_wait_for_back(&cfg, &mut st, now, &sessions) {
             continue;
         }
@@ -1741,6 +1887,18 @@ pub fn run_guard(cfg: Cfg) -> i32 {
         if !wall {
             continue;
         }
+        if log_wall {
+            // A real free-limit wall just appeared: learn this IP's capacity from its call count.
+            let reset_boundary = (next_free_reset(now as f64) - 86400.0) as i64;
+            let anchor = (gf(&st, "last_ok_hop") as i64).max(reset_boundary);
+            if anchor > 0 {
+                let calls = oc::free_model_calls_since(&cfg, anchor * 1000);
+                if (50..=5000).contains(&calls) && gi(&st, "limit_est_cap") != calls {
+                    set_i(&mut st, "limit_est_cap", calls);
+                    save_state(&cfg, &st);
+                }
+            }
+        }
         if !sessions.is_empty() {
             let (left, handled) = move_limited_chats(&cfg, &mut st, &sessions, now);
             sessions = left;
@@ -1751,6 +1909,9 @@ pub fn run_guard(cfg: Cfg) -> i32 {
         if note_wall(&cfg, &mut st, now) {
             st.remove("probe_spent");
             save_state(&cfg, &st);
+            if cfg.rotation_gate_file.is_file() {
+                release_gate(&cfg, "auto-rotation paused (backoff)");
+            }
             auto_tor(&cfg, &mut st, warp_bin.as_deref(), now, &sessions, false);
             continue;
         }
@@ -1759,6 +1920,7 @@ pub fn run_guard(cfg: Cfg) -> i32 {
         }
         save_state(&cfg, &st);
         if gi(&st, "next_address_at") != 0 {
+            arm_rotation_gate(&cfg, &st, "Free limit reached - waiting for the next address");
             continue;
         }
         if gi(&st, "failed_hops") >= TOR_PREFETCH_AT {
@@ -1778,6 +1940,7 @@ pub fn run_guard(cfg: Cfg) -> i32 {
             st.remove("probe_spent");
             rotate(&cfg, &mut st, warp_bin.as_deref(), false, true);
         } else if probe_wall {
+            arm_rotation_gate(&cfg, &st, "Free limit reached - waiting to rotate");
             append_log(
                 &cfg.guard_log_file,
                 &format!(
@@ -1792,6 +1955,18 @@ pub fn run_guard(cfg: Cfg) -> i32 {
                 &format!("{n} more chat(s) hit the limit around the last IP change ({age}s ago) — sending them 'continue'"),
             );
             dispatch_auto_resume(&cfg, &mut st);
+        } else if !pending_empty(&st) {
+            let wait = (gi(&st, "last_hop") + COOLDOWN_SECONDS + 1).max(now + 1);
+            set_i(&mut st, "next_address_at", wait);
+            save_state(&cfg, &st);
+            arm_rotation_gate(&cfg, &st, "Free limit reached - waiting for rotation cooldown");
+            append_log(
+                &cfg.guard_log_file,
+                &format!(
+                    "wall seen but in cooldown ({age}s < {COOLDOWN_SECONDS}s) — rotating in {}s; OpenCode paused",
+                    (wait - now).max(1)
+                ),
+            );
         } else {
             append_log(
                 &cfg.guard_log_file,
@@ -1816,7 +1991,19 @@ pub fn run_guard_standalone(cfg: Cfg) -> i32 {
 pub fn state_summary(cfg: &Cfg) -> HashMap<String, Value> {
     let st = load_state(cfg);
     let mut out = HashMap::new();
-    for k in ["current", "hops", "good_hops", "failed_hops", "backoff_until", "last_ok_hop", "last_hop", "day_hops"] {
+    for k in [
+        "current",
+        "hops",
+        "good_hops",
+        "failed_hops",
+        "backoff_until",
+        "last_ok_hop",
+        "last_hop",
+        "day_hops",
+        "day_key",
+        "limit_est_cap",
+        "next_address_at",
+    ] {
         if let Some(v) = st.get(k) {
             out.insert(k.to_string(), v.clone());
         }

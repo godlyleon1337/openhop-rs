@@ -3,6 +3,7 @@
 
 use serde_json::{Map, Value};
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::fs;
 use std::mem::size_of;
 use std::os::windows::process::CommandExt;
@@ -687,6 +688,55 @@ fn draw_toggle(hdc: HDC, x: i32, y: i32, on: bool, hover: bool, bg: u32, s: f32)
     );
 }
 
+#[derive(Clone, Copy)]
+struct LimitUsage {
+    calls: i64,
+    cap: i64,
+    pct: i32,
+    known: bool,
+}
+
+static USAGE_CACHE: OnceLock<Mutex<(Instant, i64, i64)>> = OnceLock::new();
+
+fn limit_pct(calls: i64, cap: i64) -> i32 {
+    if cap <= 0 {
+        return 0;
+    }
+    ((calls.max(0) as f64) * 100.0 / cap as f64).round().clamp(0.0, 100.0) as i32
+}
+
+/// Local estimate of free-limit use on the current IP (OpenCode itself exposes no quota figure).
+fn limit_usage(cfg: &Cfg, st: &HashMap<String, Value>) -> LimitUsage {
+    let cap = st
+        .get("limit_est_cap")
+        .and_then(|v| v.as_i64())
+        .filter(|c| (50..=5000).contains(c))
+        .unwrap_or(crate::oc::DEFAULT_FREE_LIMIT_CALLS);
+    let last_hop = st
+        .get("last_ok_hop")
+        .and_then(|v| v.as_f64())
+        .filter(|v| *v > 0.0)
+        .or_else(|| st.get("last_hop").and_then(|v| v.as_f64()))
+        .unwrap_or(0.0) as i64;
+    if last_hop <= 0 {
+        return LimitUsage { calls: 0, cap, pct: 0, known: false };
+    }
+    let reset_boundary = (next_free_reset(now()) - 86400.0) as i64;
+    let anchor = last_hop.max(reset_boundary);
+    let cache = USAGE_CACHE.get_or_init(|| Mutex::new((Instant::now() - Duration::from_secs(60), -1, 0)));
+    if let Ok(g) = cache.lock() {
+        let (at, a, c) = *g;
+        if a == anchor && at.elapsed() < Duration::from_secs(3) {
+            return LimitUsage { calls: c, cap, pct: limit_pct(c, cap), known: true };
+        }
+    }
+    let calls = oc::free_model_calls_since(cfg, anchor * 1000);
+    if let Ok(mut g) = cache.lock() {
+        *g = (Instant::now(), anchor, calls);
+    }
+    LimitUsage { calls, cap, pct: limit_pct(calls, cap), known: true }
+}
+
 #[derive(Clone)]
 struct View {
     protected: bool,
@@ -701,6 +751,8 @@ struct View {
     tor_active: bool,
     toggles: [bool; 5],
     hovered: usize,
+    usage: LimitUsage,
+    rotating: bool,
 }
 
 fn compute_view(cfg: &Cfg) -> View {
@@ -727,7 +779,7 @@ fn compute_view(cfg: &Cfg) -> View {
     }
     .to_string();
 
-    let (protected, title, mode_line) = match mode.as_str() {
+    let (protected, title, mut mode_line) = match mode.as_str() {
         "warp" | "clean" => {
             if warp_path_leaking(cfg, 120.0) {
                 (false, "Not protected".to_string(), "WARP is leaking \u{2014} OpenCode is blocked".to_string())
@@ -769,12 +821,20 @@ fn compute_view(cfg: &Cfg) -> View {
         format!("{today_hops} new IP{} today", if today_hops == 1 { "" } else { "s" })
     };
 
+    let rotating = crate::util::rotation_gate_active(cfg);
+    if rotating && protected {
+        mode_line = "Changing IP \u{2014} OpenCode paused".to_string();
+    }
+    let usage = limit_usage(cfg, &st);
+
     let now_i_v = now_i();
     let backoff = st.get("backoff_until").and_then(|v| v.as_i64()).unwrap_or(0);
     let last_ok = st.get("last_ok_hop").and_then(|v| v.as_i64()).unwrap_or(0);
     let probe_spent = st.get("probe_spent").and_then(|v| v.as_i64()).unwrap_or(0);
     let back_at = probe::last_back_at(cfg);
-    let rotation_line = if backoff > now_i_v {
+    let rotation_line = if rotating {
+        "Rotating\u{2026}".to_string()
+    } else if backoff > now_i_v {
         format!("Paused \u{b7} {} min", ((backoff - now_i_v + 59) / 60).max(1))
     } else if probe_spent != 0 && probe_spent == last_ok && back_at > now() {
         format!("Resets {}", fmt_local_hhmm(back_at))
@@ -795,7 +855,7 @@ fn compute_view(cfg: &Cfg) -> View {
         protected,
         title,
         mode_line,
-        notice: current_notice(),
+        notice: if rotating { Some("ROTATING".to_string()) } else { current_notice() },
         guard_kind,
         guard_label,
         rotation_line,
@@ -804,6 +864,8 @@ fn compute_view(cfg: &Cfg) -> View {
         tor_active: mode == "tor",
         toggles,
         hovered: HOVER.load(Ordering::Relaxed),
+        usage,
+        rotating,
     }
 }
 
@@ -1072,6 +1134,63 @@ fn paint_window(hdc: HDC, w: i32, h: i32, cfg: &Cfg, s: f32) {
             GOLD,
             DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS,
         );
+    }
+
+    // ---- estimated free-limit meter (local estimate, call count on this IP) ----
+    let us = v.usage;
+    let meter_x = col_x;
+    let meter_w = (hero.x + hero.w - px(14.0) - meter_x).max(0);
+    let meter_label_y = hero.y + px(135.0);
+    let meter_label_h = px(16.0);
+    draw_text(
+        hdc,
+        "FREE LIMIT \u{b7} EST.",
+        meter_x,
+        meter_label_y,
+        px(110.0),
+        meter_label_h,
+        px(9.5),
+        700,
+        DIM,
+        DT_LEFT | DT_VCENTER,
+    );
+    let meter_col = if us.pct >= 90 { RED } else if us.pct >= 75 { AMBER } else { GOLD };
+    let meter_text = if !us.known {
+        "Waiting for data".to_string()
+    } else if v.rotating {
+        format!("~{}% \u{b7} rotating\u{2026}", us.pct)
+    } else {
+        format!("~{}% used \u{b7} {} / ~{} calls", us.pct, us.calls, us.cap)
+    };
+    draw_text(
+        hdc,
+        &meter_text,
+        meter_x + px(112.0),
+        meter_label_y,
+        (meter_w - px(112.0)).max(0),
+        meter_label_h,
+        px(10.5),
+        600,
+        if us.known { meter_col } else { MUTED },
+        DT_RIGHT | DT_VCENTER | DT_END_ELLIPSIS,
+    );
+    let bar_y = hero.y + px(152.0);
+    let bar_h = px(7.0).max(4);
+    let bar_r = bar_h / 2;
+    fill_round(hdc, meter_x, bar_y, meter_w, bar_h, bar_r, rgb(10, 16, 27));
+    stroke_round(hdc, meter_x, bar_y, meter_w, bar_h, bar_r, SURFACE_EDGE);
+    let inner_x = meter_x + px(1.0);
+    let inner_y = bar_y + px(1.0);
+    let inner_w = (meter_w - px(2.0)).max(0);
+    let inner_h = (bar_h - px(2.0)).max(2);
+    let frac = if us.known { (us.calls as f32 / us.cap.max(1) as f32).clamp(0.0, 1.0) } else { 0.0 };
+    let fill_w = (inner_w as f32 * frac).round() as i32;
+    if fill_w > 0 {
+        if fill_w > inner_h {
+            fill_round(hdc, inner_x, inner_y, fill_w, inner_h, inner_h / 2, meter_col);
+        } else {
+            fill_rect(hdc, inner_x, inner_y, fill_w, inner_h, meter_col);
+        }
     }
 
     // ---- status strip ----
@@ -1666,6 +1785,38 @@ fn tray_active(cfg: &Cfg) -> bool {
     hb > 0 && now_i() - hb <= 35
 }
 
+fn copy_wide(text: &str, dst: &mut [u16]) {
+    if dst.is_empty() {
+        return;
+    }
+    let w = wide(text);
+    let n = w.len().min(dst.len());
+    dst[..n].copy_from_slice(&w[..n]);
+    if n == dst.len() {
+        dst[n - 1] = 0;
+    }
+}
+
+/// Show a native tray toast/balloon (Windows turns balloons into Action Center toasts).
+pub fn notify(title: &str, body: &str) -> bool {
+    let raw = TRAY_HWND.load(Ordering::Relaxed);
+    if raw == 0 {
+        return false;
+    }
+    unsafe {
+        let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+        nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+        nid.hWnd = raw as HWND;
+        nid.uID = 1;
+        nid.uFlags = NIF_INFO;
+        copy_wide(title, &mut nid.szInfoTitle);
+        copy_wide(body, &mut nid.szInfo);
+        nid.Anonymous.uTimeout = 10_000;
+        nid.dwInfoFlags = NIIF_INFO;
+        Shell_NotifyIconW(NIM_MODIFY, &nid) != 0
+    }
+}
+
 unsafe fn tray_fill(cfg: &Cfg, hwnd: HWND, icon: HICON, tip: &str) -> NOTIFYICONDATAW {
     let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
     nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
@@ -1683,7 +1834,8 @@ unsafe fn tray_fill(cfg: &Cfg, hwnd: HWND, icon: HICON, tip: &str) -> NOTIFYICON
 
 unsafe fn tray_update(cfg: &Cfg, hwnd: HWND) {
     let active = tray_active(cfg);
-    let idx = if active { 0 } else { 1 };
+    let rotating = crate::util::rotation_gate_active(cfg);
+    let idx = if active && !rotating { 0 } else { 1 };
     let icons = TRAY_ICONS.get_or_init(|| {
         Mutex::new(TrayIcons {
             green: create_icon_from_raw(ASSET_TRAY_GREEN, ASSET_TRAY_W),
@@ -1701,7 +1853,9 @@ unsafe fn tray_update(cfg: &Cfg, hwnd: HWND) {
         }
         Err(_) => LoadIconW(0, IDI_APPLICATION),
     };
-    let tip = if active {
+    let tip = if rotating {
+        format!("{APP_NAME} \u{2014} Rotating IP (OpenCode paused)")
+    } else if active {
         format!("{APP_NAME} \u{2014} Protected")
     } else if win::opencode_running() {
         format!("{APP_NAME} \u{2014} Starting\u{2026}")

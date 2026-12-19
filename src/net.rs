@@ -336,6 +336,11 @@ pub fn proxy_env(port: u16, cwd: Option<&std::path::Path>) -> Vec<(String, Strin
     for k in ["HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy"] {
         set(&mut env, k, &url);
     }
+    // Our own CLI runs must stay on the openhop proxy even when the OpenCode-WARP plugin is
+    // installed: point its proxy override at this lane/service proxy and its control calls at
+    // a closed loopback port so it never rotates a helper behind the guard's back.
+    set(&mut env, "OPENCODE_WARP_PROXY", &url);
+    set(&mut env, "OPENCODE_WARP_CONTROL", "http://127.0.0.1:1/");
     for k in ["NO_PROXY", "no_proxy"] {
         set(&mut env, k, "127.0.0.1,localhost,::1");
     }

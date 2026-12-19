@@ -5,6 +5,7 @@
 #![allow(dead_code)]
 
 mod guard;
+mod helper;
 mod keeper;
 mod net;
 mod oc;
@@ -92,6 +93,7 @@ fn main() {
     let mut mode_proxy = false;
     let mut mode_lane = false;
     let mut mode_selftest_probe = false;
+    let mut watchdog_pid: Option<u32> = None;
     let mut model_arg = String::new();
     let mut autostart = false;
     let mut lane_args: Vec<String> = Vec::new();
@@ -116,6 +118,10 @@ fn main() {
     let mut i = 1;
     while i < args.len() && !mode_lane {
         match args[i].as_str() {
+            "--helper-watchdog" if i + 1 < args.len() => {
+                watchdog_pid = args[i + 1].parse().ok();
+                i += 1;
+            }
             "--port" if i + 1 < args.len() => {
                 port = args[i + 1].parse().unwrap_or(port);
                 i += 1;
@@ -146,6 +152,10 @@ fn main() {
             std::process::exit(1);
         }
     };
+    if let Some(pid) = watchdog_pid {
+        helper::watchdog(&cfg, pid);
+        std::process::exit(0);
+    }
     if mode_selftest_probe {
         // Dev self-test: run the real hidden IP-test chat through a local proxy and print the verdict.
         let model = if model_arg.is_empty() { "opencode/deepseek-v4.1-flash-free".to_string() } else { model_arg };

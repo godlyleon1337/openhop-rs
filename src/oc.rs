@@ -17,6 +17,24 @@ use crate::win::CREATE_NO_WINDOW;
 pub const TITLE: &str = "DeepSeek Heaven · IP test";
 pub const CONTINUE_MSG: &str = "DeepSeek Heaven: the previous chat reached OpenCode's free limit, so the work continues here. Read the attached file and carry on from where it stopped.";
 
+/// Default number of free-model calls one IP normally allows. Calibrated from observed walls.
+pub const DEFAULT_FREE_LIMIT_CALLS: i64 = 450;
+
+/// Count free-model assistant rows in OpenCode's DB since `since_ms` (local estimate basis).
+pub fn free_model_calls_since(cfg: &Cfg, since_ms: i64) -> i64 {
+    let db = db_path(cfg);
+    if !db.is_file() {
+        return 0;
+    }
+    let sql = "SELECT COUNT(*) FROM session_message WHERE type='assistant' AND time_created >= ? \
+               AND data LIKE '%\"deepseek-v4.1-flash-free\"%' AND data LIKE '%\"providerID\":\"opencode\"%' \
+               AND data NOT LIKE '%\"error\"%'";
+    match sqlite::query(&db.to_string_lossy(), sql, &[&since_ms.to_string()]) {
+        Ok(rows) => rows.first().map(|r| sqlite::col_i64(r, 0)).unwrap_or(0),
+        Err(_) => 0,
+    }
+}
+
 pub fn db_path(cfg: &Cfg) -> PathBuf {
     let default = cfg.opencode_data_dir.join("opencode.db");
     let mut best = default.clone();

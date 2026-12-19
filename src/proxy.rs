@@ -16,6 +16,7 @@ use crate::util::{append_log, now, Cfg, EgressConfig};
 use crate::warp::{bump_egress_epoch, epoch_file_mtime, trace_warp_path, warp_path_leaking};
 
 pub const NO_REAL_IP_REASON: &str = "DeepSeek Heaven: WARP isn't protecting the connection right now, so OpenCode was not sent out with your own IP. Reconnecting WARP - try again in a minute";
+pub const ROTATION_PAUSE_REASON: &str = "DeepSeek Heaven: Free limit reached - rotating to a new IP. OpenCode is paused until the new address is ready";
 const MAX_HEADER: usize = 64 * 1024;
 
 #[derive(Clone)]
@@ -512,6 +513,11 @@ fn handle(mut client: TcpStream, sh: ProxyShared) {
             None => (target.clone(), 443u16),
         };
         let opencode = is_opencode_host(&host);
+        if opencode && crate::util::rotation_gate_active(&sh.cfg) {
+            sh.note_error(&host, "OpenCode paused while rotating to a new IP");
+            write_error(&mut client, "503", ROTATION_PAUSE_REASON);
+            return;
+        }
         let epoch_before = sh.epoch.load(Ordering::Relaxed);
         match open_upstream(&sh, &host, port) {
             Ok(up) => {
@@ -559,6 +565,11 @@ fn handle(mut client: TcpStream, sh: ProxyShared) {
         None => (hostport.to_string(), 80u16),
     };
     let opencode = is_opencode_host(&host);
+    if opencode && crate::util::rotation_gate_active(&sh.cfg) {
+        sh.note_error(&host, "OpenCode paused while rotating to a new IP");
+        write_error(&mut client, "503", ROTATION_PAUSE_REASON);
+        return;
+    }
     let epoch_before = sh.epoch.load(Ordering::Relaxed);
     let up = match open_upstream(&sh, &host, port) {
         Ok(u) => u,

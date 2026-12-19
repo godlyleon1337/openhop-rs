@@ -60,6 +60,8 @@ pub struct Cfg {
     pub warp_leak_file: PathBuf,
     pub last_edge_file: PathBuf,
     pub edge_reroll_file: PathBuf,
+    pub rotation_gate_file: PathBuf,
+    pub helper_pause_file: PathBuf,
     pub strict_flag: PathBuf,
     pub heartbeat_guard: PathBuf,
     pub heartbeat_keeper: PathBuf,
@@ -135,6 +137,8 @@ impl Cfg {
             warp_leak_file: lane_dir.join("warp_leak.json"),
             last_edge_file: lane_dir.join("last_edge.txt"),
             edge_reroll_file: lane_dir.join("edge_reroll"),
+            rotation_gate_file: guard_dir.join("rotation_gate.json"),
+            helper_pause_file: guard_dir.join("helper_pause.json"),
             strict_flag: lane_dir.join("strict_proxy.flag"),
             heartbeat_guard: guard_dir.join("heartbeat.txt"),
             heartbeat_keeper: keeper_dir.join("heartbeat.txt"),
@@ -277,6 +281,64 @@ pub fn fmt_local_hhmm(epoch: f64) -> String {
 pub fn read_json(path: &Path) -> Option<Value> {
     let text = fs::read_to_string(path).ok()?;
     serde_json::from_str(&text).ok()
+}
+
+/// How long a rotation gate stays valid without a guard heartbeat refresh.
+pub const ROTATION_GATE_TTL: i64 = 120;
+
+fn num_i64(v: &Value) -> i64 {
+    match v {
+        Value::Number(n) => n.as_i64().unwrap_or_else(|| n.as_f64().unwrap_or(0.0) as i64),
+        Value::String(s) => s.trim().parse::<i64>().unwrap_or(0),
+        _ => 0,
+    }
+}
+
+/// Seconds left on the rotation gate (0 when OpenCode traffic is not paused).
+pub fn rotation_gate_remaining(cfg: &Cfg) -> i64 {
+    let Some(v) = read_json(&cfg.rotation_gate_file) else {
+        return 0;
+    };
+    let until = v.get("until").map(num_i64).unwrap_or(0);
+    (until - now_i()).max(0)
+}
+
+pub fn rotation_gate_active(cfg: &Cfg) -> bool {
+    rotation_gate_remaining(cfg) > 0
+}
+
+/// Pause OpenCode-host traffic through the proxy while an address rotation is pending/running.
+pub fn rotation_gate_on(cfg: &Cfg, reason: &str) {
+    let t = now_i();
+    let since = read_json(&cfg.rotation_gate_file)
+        .and_then(|v| v.get("since").map(num_i64))
+        .filter(|s| *s > 0 && t - *s < 600)
+        .unwrap_or(t);
+    let v = serde_json::json!({
+        "since": since,
+        "until": t + ROTATION_GATE_TTL,
+        "reason": reason,
+    });
+    write_json(&cfg.rotation_gate_file, &v);
+}
+
+/// Keep an armed gate alive while the guard is still working (called from its heartbeat).
+pub fn rotation_gate_refresh(cfg: &Cfg) {
+    // Never revive an expired gate (its helper watchdog may already have resumed).
+    if rotation_gate_remaining(cfg) <= 0 {
+        return;
+    }
+    let Some(mut v) = read_json(&cfg.rotation_gate_file) else {
+        return;
+    };
+    if let Some(o) = v.as_object_mut() {
+        o.insert("until".into(), serde_json::json!(now_i() + ROTATION_GATE_TTL));
+        write_json(&cfg.rotation_gate_file, &v);
+    }
+}
+
+pub fn rotation_gate_off(cfg: &Cfg) {
+    let _ = fs::remove_file(&cfg.rotation_gate_file);
 }
 
 pub fn write_json(path: &Path, value: &Value) {
