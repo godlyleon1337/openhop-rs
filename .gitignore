@@ -1,0 +1,14 @@
+# build output
+/target/
+/*.exe
+/dist/
+
+# python caches and asset intermediates
+__pycache__/
+*.pyc
+/assets/_*
+
+# OS junk
+Thumbs.db
+Desktop.ini
+.DS_Store

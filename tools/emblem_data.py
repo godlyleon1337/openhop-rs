@@ -1,0 +1,6 @@
+# -*- coding: utf-8 -*-
+"""Vector data for the neutral openhop-rs emblem: infinity loop and gradient defs."""
+
+INF = 'M 512 512 C 468 408, 388 330, 292 330 C 166 330, 118 430, 118 512 C 118 594, 166 694, 292 694 C 388 694, 468 616, 512 512 C 556 408, 636 330, 732 330 C 858 330, 906 430, 906 512 C 906 594, 858 694, 732 694 C 636 694, 556 616, 512 512 Z'
+
+DEFS = '  <defs>\n    <linearGradient id="navy" x1="0" y1="0" x2="0" y2="1">\n      <stop offset="0" stop-color="#213254"/>\n      <stop offset="0.55" stop-color="#121b2d"/>\n      <stop offset="1" stop-color="#0a101b"/>\n    </linearGradient>\n    <linearGradient id="gold" x1="0" y1="0" x2="1" y2="1">\n      <stop offset="0" stop-color="#fbe2a8"/>\n      <stop offset="0.45" stop-color="#e9b660"/>\n      <stop offset="1" stop-color="#c88d38"/>\n    </linearGradient>\n    <linearGradient id="goldVert" x1="0" y1="0" x2="0" y2="1">\n      <stop offset="0" stop-color="#ffe9bd"/>\n      <stop offset="0.5" stop-color="#eebc69"/>\n      <stop offset="1" stop-color="#d0953f"/>\n    </linearGradient>\n    <radialGradient id="glow" cx="50%" cy="40%" r="62%">\n      <stop offset="0" stop-color="#e8b662" stop-opacity="0.22"/>\n      <stop offset="1" stop-color="#e8b662" stop-opacity="0"/>\n    </radialGradient>\n    <clipPath id="clip"><rect x="56" y="56" width="912" height="912" rx="214"/></clipPath>\n  </defs>'

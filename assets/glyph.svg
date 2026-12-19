@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="700" height="700" viewBox="0 0 700 700">
+  <g transform="translate(350 350) scale(0.66) translate(-512 -512)">
+    <path d="M 512 512 C 468 408, 388 330, 292 330 C 166 330, 118 430, 118 512 C 118 594, 166 694, 292 694 C 388 694, 468 616, 512 512 C 556 408, 636 330, 732 330 C 858 330, 906 430, 906 512 C 906 594, 858 694, 732 694 C 636 694, 556 616, 512 512 Z" fill="none" stroke="#1a140a" stroke-width="104" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+</svg>
